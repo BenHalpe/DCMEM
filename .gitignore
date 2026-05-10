@@ -1,0 +1,29 @@
+# Data directories and output
+data/
+runs/
+eval_cfg/
+eval_cfg_cubicc/
+eval_cfg_cubicc_drop0/
+eval_cfg_cubicc_drop01_test/
+
+# Data and model weights files
+*.npy
+*.pt
+*.pth
+*.mat
+*.vocab
+
+# Python caches
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# Environments
+env/
+venv/
+.env
+
+# IDEs
+.vscode/
+.idea/

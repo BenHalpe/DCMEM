@@ -1,0 +1,150 @@
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+import numpy as np
+
+
+def actvn(x):
+    out = torch.nn.functional.leaky_relu(x, 2e-1)
+    return out
+
+
+class ResnetBlock(nn.Module):
+    def __init__(self, fin, fout, fhidden=None, is_bias=True):
+        super().__init__()
+        # Attributes
+        self.is_bias = is_bias
+        self.learned_shortcut = (fin != fout)
+        self.fin = fin
+        self.fout = fout
+        if fhidden is None:
+            self.fhidden = min(fin, fout)
+        else:
+            self.fhidden = fhidden
+        # Submodules
+        self.conv_0 = nn.Conv2d(self.fin, self.fhidden, 3, stride=1, padding=1)
+        self.conv_1 = nn.Conv2d(self.fhidden, self.fout, 3, stride=1, padding=1, bias=is_bias)
+        if self.learned_shortcut:
+            self.conv_s = nn.Conv2d(self.fin, self.fout, 1, stride=1, padding=0, bias=False)
+
+    def forward(self, x):
+        x_s = self._shortcut(x)
+        dx = self.conv_0(actvn(x))
+        dx = self.conv_1(actvn(dx))
+        out = x_s + 0.1*dx
+        return out
+
+    def _shortcut(self, x):
+        if self.learned_shortcut:
+            x_s = self.conv_s(x)
+        else:
+            x_s = x
+        return x_s
+
+
+class Enc_SVHN(nn.Module):
+    def __init__(self, ndim_z, ndim_w, chan=3):
+        super().__init__()
+        s0 = self.s0 = 8
+        nf = self.nf = 64  # nfilter
+        nf_max = self.nf_max = 256  # nfilter_max
+        size = 32
+
+        # Submodules
+        nlayers = int(np.log2(size / s0))
+        self.nf0 = min(nf_max, nf * 2**nlayers)
+
+        blocks_w = [
+            ResnetBlock(nf, nf)
+        ]
+
+        blocks_z = [
+            ResnetBlock(nf, nf)
+        ]
+
+        for i in range(nlayers):
+            nf0 = min(nf * 2**i, nf_max)
+            nf1 = min(nf * 2**(i+1), nf_max)
+            blocks_w += [
+                nn.AvgPool2d(3, stride=2, padding=1),
+                ResnetBlock(nf0, nf1),
+            ]
+            blocks_z += [
+                nn.AvgPool2d(3, stride=2, padding=1),
+                ResnetBlock(nf0, nf1),
+            ]
+
+        self.conv_img_w = nn.Conv2d(chan, 1 * nf, 3, padding=1)
+        self.resnet_w = nn.Sequential(*blocks_w)
+        self.fc_mu_w = nn.Linear(self.nf0 * s0 * s0, ndim_w)
+        self.fc_lv_w = nn.Linear(self.nf0 * s0 * s0, ndim_w)
+
+        self.conv_img_z = nn.Conv2d(chan, 1 * nf, 3, padding=1)
+        self.resnet_z = nn.Sequential(*blocks_z)
+        self.fc_mu_z = nn.Linear(self.nf0 * s0 * s0, ndim_z)
+        self.fc_lv_z = nn.Linear(self.nf0 * s0 * s0, ndim_z)
+
+    def forward(self, x):
+        out_w = self.conv_img_w(x)
+        out_w = self.resnet_w(out_w)
+        out_w = out_w.view(out_w.size()[0], self.nf0 * self.s0 * self.s0)
+        mu_w = self.fc_mu_w(out_w)
+        lv_w = F.softplus(self.fc_lv_w(out_w)) + 1e-20
+
+        out_z = self.conv_img_z(x)
+        out_z = self.resnet_z(out_z)
+        out_z = out_z.view(out_z.size()[0], self.nf0 * self.s0 * self.s0)
+        mu_z = self.fc_mu_z(out_z)
+        lv_z = F.softplus(self.fc_lv_z(out_z)) + 1e-20
+
+        return torch.cat((mu_z, mu_w), dim=-1), torch.cat((lv_z, lv_w), dim=-1)
+
+
+class Dec_SVHN(nn.Module):
+    def __init__(self, ndim, chan=3):
+        super().__init__()
+        s0 = self.s0 = 8
+        nf = self.nf = 64  # nfilter
+        nf_max = self.nf_max = 256  # nfilter_max
+        size = 32
+
+        # Submodules
+        nlayers = int(np.log2(size / s0))
+        self.nf0 = min(nf_max, nf * 2**nlayers)
+
+        self.fc = nn.Linear(ndim, self.nf0*s0*s0)
+
+        blocks = []
+        for i in range(nlayers):
+            nf0 = min(nf * 2**(nlayers-i), nf_max)
+            nf1 = min(nf * 2**(nlayers-i-1), nf_max)
+            blocks += [
+                ResnetBlock(nf0, nf1),
+                nn.Upsample(scale_factor=2)
+            ]
+
+        blocks += [
+            ResnetBlock(nf, nf),
+        ]
+
+        self.resnet = nn.Sequential(*blocks)
+        self.conv_img = nn.Conv2d(nf, chan, 3, padding=1)
+
+    def forward(self, u):
+        feat = self.features(u)
+        return self.project(feat, u.size()[:-1])
+
+    def features_early(self, u):
+        return self.fc(u).view(-1, self.nf0, self.s0, self.s0)
+
+    def features_late(self, feat_early):
+        out = self.resnet(feat_early)
+        return actvn(out)
+
+    def features(self, u):
+        return self.features_late(self.features_early(u))
+
+    def project(self, feat, leading_shape):
+        out = self.conv_img(feat)
+        out = out.view(*leading_shape, *out.size()[-3:])
+        return out, torch.tensor(0.75).to(feat.device)
